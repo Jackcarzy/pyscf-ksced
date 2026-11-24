@@ -117,6 +117,21 @@ def _projector_blocks(cell_basis, cell_pp, with_grad):
         yield int(fakecell._bas[ib, 0]), cp.asarray(hl), ilp, dilp
 
 
+# Projector-AO overlaps below this are dropped. Projectors are short-ranged, so
+# for a large frozen B only the B atoms / AOs near A survive, and the A-B
+# nonlocal cross terms stop growing with B. Dropped terms are <= EPS * |h| * |D|.
+SCREEN_EPS = 1e-14
+
+
+def _support(ilp, dilp=None, eps=SCREEN_EPS):
+    '''AO columns where |<p|phi>| (or its derivative) exceeds eps (cupy indices).'''
+    import cupy as cp
+    mag = cp.abs(ilp).max(axis=(0, 1))
+    if dilp is not None:
+        mag = cp.maximum(mag, cp.abs(dilp).max(axis=(0, 1, 2)))
+    return cp.nonzero(mag > eps)[0]
+
+
 def _real_dm(dm):
     import cupy as cp
     d = cp.asarray(dm)
@@ -132,13 +147,20 @@ def a_nonlocal_on_dm_b(cell_b, cell_a, dm_b, with_grad=True):
     energy = 0.0
     grad = cp.zeros((cell_a.natm, 3))
     for atom, h, ilp, dilp in _projector_blocks(cell_b, cell_a, with_grad):
+        # Only B AOs that overlap this A projector enter: D_B shrinks to that
+        # block, so the cost no longer grows as nao_B^2.
+        idx = _support(ilp, dilp if with_grad else None)
+        if idx.size == 0:
+            continue
         hd, nd = ilp.shape[:2]
-        flat = ilp.reshape(hd * nd, nao)
-        y = (flat @ d).reshape(hd, nd, nao)
-        energy += float((ilp.conj() * cp.einsum('ij,jlp->ilp', h, y)).sum().real)
+        n = int(idx.size)
+        il = ilp[:, :, idx]
+        flat = il.reshape(hd * nd, n)
+        y = (flat @ d[idx[:, None], idx]).reshape(hd, nd, n)
+        energy += float((il.conj() * cp.einsum('ij,jlp->ilp', h, y)).sum().real)
         if with_grad:
-            y2 = (flat @ dd).reshape(hd, nd, nao)
-            r = cp.einsum('idlp,ilp->dp', dilp.conj(), cp.einsum('ij,jlp->ilp', h, y2))
+            y2 = (flat @ dd[idx[:, None], idx]).reshape(hd, nd, n)
+            r = cp.einsum('idlp,ilp->dp', dilp[..., idx].conj(), cp.einsum('ij,jlp->ilp', h, y2))
             grad[atom] += r.sum(axis=1).real
     return energy, cp.asnumpy(grad)
 
@@ -148,6 +170,8 @@ def b_nonlocal_matrix(cell_a, cell_b):
     import cupy as cp
     v = cp.zeros((cell_a.nao, cell_a.nao))
     for _, h, ilp, _ in _projector_blocks(cell_a, cell_b, False):
+        if _support(ilp).size == 0:      # B projector far from all A AOs
+            continue
         v += cp.einsum('ilp,ij,jlq->pq', ilp.conj(), h, ilp).real
     return v
 
@@ -160,6 +184,8 @@ def b_nonlocal_grad_on_a(cell_a, cell_b, dm_a):
     dd = d + d.T
     rows = cp.zeros((3, nao))
     for _, h, ilp, dilp in _projector_blocks(cell_a, cell_b, True):
+        if _support(ilp, dilp).size == 0:   # B projector far from all A AOs
+            continue
         hd, nd = ilp.shape[:2]
         y2 = (ilp.reshape(hd * nd, nao) @ dd).reshape(hd, nd, nao)
         rows += cp.einsum('idlp,ilp->dp', dilp.conj(), cp.einsum('ij,jlp->ilp', h, y2)).real
