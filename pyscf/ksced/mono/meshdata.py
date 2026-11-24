@@ -105,6 +105,25 @@ def _ao_blocks(df, kpt=None):
             yield ao_ks, p0, p1
 
 
+def grid_matrix(mf_a, v_weighted, kpts=None):
+    '''SUM_r phi_i(r)^* v(r) phi_j(r) over A's uniform mesh, in A's basis.
+
+    v_weighted: a local potential on the mesh, linear order, with the
+    quadrature weight already folded in (as _MeshData.vj). Gamma point (kpts
+    None): a real (nao_a, nao_a) array; with k-points, (nk, nao_a, nao_a).
+    '''
+    vr = v_weighted.reshape(-1)
+    js = None
+    k = getattr(mf_a, 'kpt', None) if kpts is None else kpts
+    for ao_ks, p0, p1 in _ao_blocks(mf_a.with_df, k):
+        v = _like(ao_ks[0], vr[p0:p1])[:, None]
+        blocks = [ao.conj().T.dot(ao * v) for ao in ao_ks]
+        js = blocks if js is None else [j + b for j, b in zip(js, blocks)]
+    if kpts is None:
+        return _host(js[0]).real
+    return numpy.stack([_host(j) for j in js])
+
+
 def _total_density(rho):
     '''The LDA row of a stored rho_B, spin summed.'''
     if rho.ndim == 3:                               # (2, 4, ngrids)
@@ -219,6 +238,25 @@ class _MeshData:
             self._vj = vr
         return self._vj
 
+    def energy_density(self, ni, xc):
+        '''w * rho_B * exc[rho_B] at every mesh point, linear mesh order; cached.
+
+        Summed over all points this is energy(ni, xc). A screened numint skips
+        grid points where A has no AOs; there rho = rho_B, so the energy it
+        leaves out is this density summed over the skipped points.
+        '''
+        cache = self.__dict__.setdefault('_edens', {})
+        if xc not in cache:
+            rho = self.rho()
+            xctype = ni._xc_type(xc)
+            if xctype not in ('LDA', 'GGA') or rho.ndim != 2:
+                raise NotImplementedError(
+                    'per-point rho_B energy needs a restricted LDA/GGA environment')
+            r = rho[0] if xctype == 'LDA' else rho[:4]
+            exc = ni.eval_xc_eff(xc, r, 1, xctype=xctype)[0]
+            cache[xc] = (rho[0] * self.weight) * exc
+        return cache[xc]
+
     def energy(self, ni, xc):
         '''E[rho_B] for one functional, straight off the cached density.
 
@@ -257,19 +295,8 @@ class _MeshData:
         k-point set it is (nk, nao_a, nao_a), J_k = SUM_r w phi_k(r)^* phi_k(r)
         v_J(r), and complex: the AO values carry the phase exp(ik.r).
         '''
-        df_a = mf_a.with_df
-        self._check_mesh(df_a)
-
-        vr = self.vj()
-        js = None
-        k = getattr(mf_a, 'kpt', None) if kpts is None else kpts
-        for ao_ks, p0, p1 in _ao_blocks(df_a, k):
-            v = _like(ao_ks[0], vr[p0:p1])[:, None]
-            blocks = [ao.conj().T.dot(ao * v) for ao in ao_ks]
-            js = blocks if js is None else [j + b for j, b in zip(js, blocks)]
-        if kpts is None:
-            return _host(js[0]).real
-        return numpy.stack([_host(j) for j in js])
+        self._check_mesh(mf_a.with_df)
+        return grid_matrix(mf_a, self.vj(), kpts)
 
     def _check_mesh(self, df_a):
         '''A and B must be on the same mesh for the potential to transfer.

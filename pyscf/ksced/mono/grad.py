@@ -29,7 +29,7 @@ def _backend(mf):
 
 
 def _validate(mf):
-    from pyscf.ksced.mono.grad_pp import _validate_fft_grid
+    from pyscf.ksced.mono.grad_pp import _validate_fft_grid, uniform_grid_matches
     env = mf.with_env
     cell = mf.cell
     for obj in (mf, env.mf_b):
@@ -58,11 +58,7 @@ def _validate(mf):
     if (type(mf.grids).__name__ != 'UniformGrids'
             or not np.array_equal(mf.grids.mesh, cell.mesh)):
         raise NotImplementedError('KSCED gradients require the fixed uniform FFT grid')
-    coords = cell.get_uniform_grids()
-    if (mf.grids.coords.shape != coords.shape
-            or not np.allclose(to_host(mf.grids.coords), coords, rtol=0, atol=1e-12)
-            or not np.allclose(to_host(mf.grids.weights), cell.vol / len(coords),
-                               rtol=0, atol=1e-12)):
+    if not uniform_grid_matches(mf.grids, cell):
         raise NotImplementedError('KSCED gradients do not support modified quadrature points or weights')
     if not np.allclose(env.mol_a.atom_coords(), cell.atom_coords(), rtol=0, atol=1e-12):
         raise ValueError('The frozen environment was rebound to a different A geometry')
@@ -111,9 +107,33 @@ def _ao_blocks(mf, deriv):
 
         def evaluate(c):
             return ni.eval_ao_kpts(cell, c, kpts=kpts, deriv=deriv, opt=opt)[0]
+        # GPU4PySCF per-tile AO screening (ni.screen_ao): only grid tiles some
+        # AO reaches, with only those AOs; values elsewhere are exactly zero.
+        blocks = _screened_blocks_for(mf, deriv, block) if getattr(
+            mf._numint, 'screen_ao', False) else None
+        if blocks is not None:
+            coords_d = xp.asarray(coords)
+            for pidx, aoidx in blocks:
+                pidx, aoidx = xp.asarray(pidx), xp.asarray(aoidx)
+                ao = xp.asarray(evaluate(coords_d[pidx])).real[..., aoidx]
+                yield pidx, aoidx, xp.ascontiguousarray(ao)
+            return
     for p0 in range(0, len(coords), block):
         p1 = min(len(coords), p0 + block)
-        yield p0, p1, xp.asarray(evaluate(coords[p0:p1])).real
+        yield slice(p0, p1), None, xp.asarray(evaluate(coords[p0:p1])).real
+
+
+def _screened_blocks_for(mf, deriv, block):
+    '''GPU4PySCF tile-screened (point_index, ao_index) blocks, or None.'''
+    try:
+        from gpu4pyscf.pbc.dft.numint import _screened_blocks
+        from gpu4pyscf.pbc.dft.gen_grid import UniformGrids
+    except ImportError:
+        return None
+    grids = getattr(mf, 'grids', None)
+    if not isinstance(grids, UniformGrids):
+        return None
+    return _screened_blocks(mf.cell, grids, deriv, block)
 
 
 def _density(ao, dms, xp):
@@ -165,16 +185,32 @@ def _ao_response(ao, dao, w, xp):
     return out
 
 
-def _grid_gradient(mf, dm):
+def _grid_gradient(mf, dm, fold_local=False):
+    '''Grid-term gradient components. With fold_local (multigrid only), A's own
+    v_loc rides in the same AO-response contraction, and rho_A(G) is returned
+    under the key '_rho_a_g' for vne_gradient(fold_local=...).'''
+    from pyscf.ksced.mono import multigrid as _mg
+    if _mg.is_multigrid(mf._numint):
+        # GPU4PySCF multigrid: one AO-centre contraction of the whole folded
+        # potential (XC, T_nad, J, B's potential, external) built as in get_veff.
+        out = _mg.ksced_grid_gradient(mf, dm, fold_local=fold_local)
+        if out is None:
+            raise NotImplementedError('KSCED multigrid gradient: see mono/multigrid.py')
+        g, rho_a_g = out
+        return {'grid': g, '_rho_a_g': rho_a_g} if fold_local else {'grid': g}
+    if fold_local:
+        raise ValueError('fold_local needs the multigrid numint')
     xp, _, tools = _backend(mf)
     env, cell = mf.with_env, mf.cell
     polarized = dm.ndim == 3 or env.polarized
     dm = xp.asarray(dm)
     dms = dm if dm.ndim == 3 else (xp.stack([dm * .5] * 2) if polarized else dm[None])
     ngrids = int(np.prod(cell.mesh))
-    rho_a = xp.empty((len(dms), 4, ngrids))
-    for p0, p1, ao in _ao_blocks(mf, 1):
-        rho_a[..., p0:p1] = _density(ao, dms, xp)
+    # Zeros: screened blocks skip grid points where A has no AOs (rho_A = 0).
+    rho_a = xp.zeros((len(dms), 4, ngrids))
+    for sel, aoidx, ao in _ao_blocks(mf, 1):
+        d = dms if aoidx is None else dms[:, aoidx[:, None], aoidx]
+        rho_a[..., sel] = _density(ao, d, xp)
     mesh_b = env._mesh_data(mf._numint, mf.kpt)
     rho_b = xp.asarray(to_host(mesh_b.rho())) if xp is np else xp.asarray(mesh_b.rho())
     if rho_b.ndim == 2:
@@ -182,25 +218,49 @@ def _grid_gradient(mf, dm):
     weight = cell.vol / ngrids
     rho_g = tools.fft(rho_a[:, 0].sum(axis=0), cell.mesh)
     vj = tools.ifft(rho_g * tools.get_coulG(cell, mesh=cell.mesh), cell.mesh).real * weight
-    vb = mesh_b.vj()
-    vj += xp.asarray(to_host(vb)) if xp is np else xp.asarray(vb)
-    names = ('hartree', 'xc', 'kinetic_nad')
+    # B's potential: v_J^B, or v_es^B = v_J^B + v_loc^B on the mesh route, whose
+    # Pulay term (B's local PP on A's moving AOs) then comes with the Hartree one.
+    vb = env.v_es_b_weighted() if (xp is not np and env.ves_on_mesh(mf._numint)) else mesh_b.vj()
+    vj = vj.reshape(-1) + (xp.asarray(to_host(vb)) if xp is np else xp.asarray(vb)).reshape(-1)
+    # rho_A on the full mesh, for callers that need it next (QM/MM reaction
+    # forces): electrons per Bohr^3, linear mesh order.
+    mf.grid_density_a = rho_a[:, 0].sum(axis=0)
+    # An external local potential (mf.ext_potential, Hartree per electron) is
+    # in the Fock matrix through get_veff; its AO-centre (Pulay) derivative is
+    # the same contraction as the Hartree term, so it rides along here.
+    ext = getattr(mf, 'ext_potential', None)
+    if ext is not None:
+        ext = xp.asarray(ext, dtype=float).reshape(-1) * weight
+    names = ('hartree', 'xc', 'kinetic_nad') + (('external',) if ext is not None else ())
     acc = {name: xp.zeros((3, cell.nao)) for name in names}
-    for p0, p1, ao in _ao_blocks(mf, 2):
-        ra = rho_a[..., p0:p1]
-        rt = ra + rho_b[..., p0:p1]
+    vj = vj.reshape(-1)
+    for sel, aoidx, ao in _ao_blocks(mf, 2):
+        ra = rho_a[..., sel]
+        rt = ra + rho_b[..., sel]
         vx = _potential(mf._numint, mf.xc, rt, polarized, xp) * weight
         vt = (_potential(mf._numint, mf.t_nad, rt, polarized, xp)
               - _potential(mf._numint, mf.t_nad, ra, polarized, xp)) * weight
-        wj = xp.zeros((4, p1 - p0))
-        wj[0] = vj[p0:p1]
+        wj = xp.zeros((4, ao.shape[1]))
+        wj[0] = vj[sel]
+        terms = [('hartree', wj), ('xc', None), ('kinetic_nad', None)]
+        if ext is not None:
+            we = xp.zeros((4, ao.shape[1]))
+            we[0] = ext[sel]
+            terms.append(('external', we))
         for s, d in enumerate(dms):
+            if aoidx is not None:
+                d = d[aoidx[:, None], aoidx]
             # d/dR phi_mu(r-R) = -d/dr phi_mu. Both AO factors move; the
             # potentials are contracted per AO first (_ao_response).
             dao = xp.einsum('xgi,ij->xgj', ao[:4], d)
-            acc['hartree'] += _ao_response(ao, dao, wj, xp)
-            acc['xc'] += _ao_response(ao, dao, vx[s], xp)
-            acc['kinetic_nad'] += _ao_response(ao, dao, vt[s], xp)
+            spin_terms = [(n, w if w is not None else (vx[s] if n == 'xc' else vt[s]))
+                          for n, w in terms]
+            for name, w in spin_terms:
+                r = _ao_response(ao, dao, w, xp)
+                if aoidx is None:
+                    acc[name] += r
+                else:
+                    acc[name][:, aoidx] += r
     owner = np.zeros((cell.nao, cell.natm))
     for atom, (_, _, a0, a1) in enumerate(cell.aoslice_by_atom()):
         owner[a0:a1, atom] = 1
@@ -241,19 +301,34 @@ class Gradients(pbc_grad.GradientsBase):
         else:
             weighted = sum((c * (o * e)).dot(c.conj().T).real
                            for c, o, e in zip(coeff, occ, energy))
-        self.components = _grid_gradient(mf, dm_backend)
+        env = mf.with_env
+        mesh_route = env.ves_on_mesh(mf._numint)
+        # Multigrid + mesh route: A's own local PP joins the grid term's single
+        # AO-response contraction and reuses its rho_A(G) (exact, one pass less).
+        from pyscf.ksced.mono import multigrid as _mg
+        plain = mf.undo_ksced()
+        fold = (mesh_route and _mg.is_multigrid(mf._numint)
+                and getattr(plain, '_numint', None) is mf._numint)
+        self.components = _grid_gradient(mf, dm_backend, fold_local=fold)
+        rho_a_g = self.components.pop('_rho_a_g', None)
         self.components['kinetic'] = -_contract_ip(cell, cell.pbc_intor('int1e_ipkin'), total)
         self.components['pulay'] = _contract_ip(cell, cell.pbc_intor('int1e_ipovlp'), weighted)
-        env = mf.with_env
-        ab = env.mol_ab
-        padded = np.zeros((ab.nao, ab.nao))
-        padded[:cell.nao, :cell.nao] = total
-        padded[cell.nao:, cell.nao:] = to_host(_spin_sum(env.dm_b))
-        # B's backend builds both cross operators. A's own operator may use
-        # a different backend; keep all three terms to preserve that energy.
-        pp = vne_gradient(env._mf_on(ab), ab, padded)[:cell.natm]
-        pp -= vne_gradient(env._mf_on(cell), cell, total)
-        pp += vne_gradient(mf.undo_ksced(), cell, total)
+        if mesh_route:
+            # Mesh route: A's own PP (native) + the A-B cross terms in A's size:
+            # B's projectors on A's AO centres, A's PP on the frozen rho_B / D_B.
+            # B's local PP on A's AOs is in the grid term (v_es^B, 'hartree').
+            pp = vne_gradient(plain, cell, total, fold_local=rho_a_g)
+            pp += env.grad_vne_cross(total)
+        else:
+            ab = env.mol_ab
+            padded = np.zeros((ab.nao, ab.nao))
+            padded[:cell.nao, :cell.nao] = total
+            padded[cell.nao:, cell.nao:] = to_host(_spin_sum(env.dm_b))
+            # B's backend builds both cross operators. A's own operator may use
+            # a different backend; keep all three terms to preserve that energy.
+            pp = vne_gradient(env._mf_on(ab), ab, padded)[:cell.natm]
+            pp -= vne_gradient(env._mf_on(cell), cell, total)
+            pp += vne_gradient(mf.undo_ksced(), cell, total)
         self.components['electron_nuclear'] = pp
         out = sum(self.components.values())
         return out if atmlst is None else out[atmlst]

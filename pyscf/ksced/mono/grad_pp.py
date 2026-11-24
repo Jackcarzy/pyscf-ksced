@@ -21,15 +21,38 @@ def _validate_fft_grid(mf, cell):
             or not np.allclose(grids.cell.lattice_vectors(), cell.lattice_vectors(),
                                rtol=0, atol=1e-12)):
         raise NotImplementedError('KSCED gradients require uniform FFTDF grids bound to the cell')
-    coords = cell.get_uniform_grids(mesh)
-    if (grids.coords.shape != coords.shape
-            or not np.allclose(to_host(grids.coords), coords, rtol=0, atol=1e-12)
-            or not np.allclose(to_host(grids.weights), cell.vol / len(coords),
-                               rtol=0, atol=1e-12)):
+    if not uniform_grid_matches(grids, cell, mesh):
         raise NotImplementedError('KSCED gradients do not support modified FFTDF grid points or weights')
 
 
-def vne_gradient(mf, cell, dm, kpts=None):
+def uniform_grid_matches(grids, cell, mesh=None):
+    '''Whether grids.coords / grids.weights are the plain uniform FFT grid of cell.
+
+    Same test as allclose(coords, cell.get_uniform_grids(mesh), atol=1e-12), done
+    where the grid lives: on the GPU no 13 M x 3 copy to the host is made.
+    '''
+    mesh = [int(n) for n in (cell.mesh if mesh is None else mesh)]
+    coords, weights = grids.coords, grids.weights
+    ngrids = int(np.prod(mesh))
+    if tuple(coords.shape) != (ngrids, 3):
+        return False
+    xp = np
+    if type(coords).__module__.startswith('cupy'):
+        import cupy as xp
+    a = xp.asarray(cell.lattice_vectors(), dtype=float)
+    # As Cell.get_uniform_grids (wrap_around=True): C order, point (i, j, k) =
+    # f0[i] a0 + f1[j] a1 + f2[k] a2 with f = fftfreq(n), i.e. wrapped about the origin.
+    f = [xp.asarray(np.fft.fftfreq(n)) for n in mesh]
+    plane = (f[1][:, None, None] * a[1] + f[2][None, :, None] * a[2]).reshape(-1, 3)
+    c = coords.reshape(mesh[0], -1, 3)
+    for i in range(mesh[0]):
+        if float(xp.max(xp.abs(c[i] - (plane + f[0][i] * a[0])))) > 1e-12:
+            return False
+    w = xp.asarray(weights, dtype=float)
+    return float(xp.max(xp.abs(w - cell.vol / ngrids))) <= 1e-12
+
+
+def vne_gradient(mf, cell, dm, kpts=None, fold_local=None):
     """Return d Tr[D Vne]/dR, including AO response, in Hartree/Bohr.
 
     ``mf`` must be the plain SCF object whose get_hcore defined this term,
@@ -38,6 +61,11 @@ def vne_gradient(mf, cell, dm, kpts=None):
 
     With ``kpts`` (nk, 3), ``mf`` is the k-point (KRKS) object, ``dm`` is
     (nk, nao, nao) and the result is d/dR of (1/nk) sum_k Tr[D_k Vne_k].
+
+    ``fold_local`` (Gamma, multigrid v2 only): rho_A(G) on the numint's mesh, when
+    the caller has already added v_loc(G) of ``cell`` to its own AO-response
+    potential (mono/multigrid.py). Then only the atom-centre local term and the
+    nonlocal term are returned here, and no density is rebuilt.
     """
     core = getattr(mf.get_hcore, '__func__', None)
     module = getattr(core, '__module__', '')
@@ -81,7 +109,7 @@ def vne_gradient(mf, cell, dm, kpts=None):
         if isinstance(ni, multigrid.MultiGridNumInt):
             raise NotImplementedError('KSCED gradients do not support multigrid v1')
         if isinstance(ni, multigrid_v2.MultiGridNumInt):
-            return _multigrid_gradient(ni, cell, dm, kpts)
+            return _multigrid_gradient(ni, cell, dm, kpts, fold_local)
         if np.prod(cell.mesh) < 500**3:
             # GPU HF/RKS chooses this even with an ordinary NumInt.  Its mesh
             # comes from cell, not from the FFTDF Coulomb fitting object.
@@ -90,12 +118,14 @@ def vne_gradient(mf, cell, dm, kpts=None):
         from pyscf.pbc.dft.multigrid import MultiGridNumInt
         if isinstance(getattr(mf, '_numint', None), MultiGridNumInt):
             raise NotImplementedError('KSCED gradients do not support CPU multigrid')
+    if fold_local is not None:
+        raise ValueError('fold_local needs the multigrid v2 numint that built it')
     if kpts is not None:
         return _fft_gradient_kpts(cell, dm, np.asarray(mf.with_df.mesh), kpts)
     return _fft_gradient(cell, dm, np.asarray(mf.with_df.mesh))
 
 
-def _multigrid_gradient(ni, cell, dm, kpts=None):
+def _multigrid_gradient(ni, cell, dm, kpts=None, fold_local=None):
     """Native GPU local multigrid and Gaussian nonlocal projector response.
 
     With kpts, GPU4PySCF's k-point AO-response and nonlocal routines return
@@ -112,13 +142,16 @@ def _multigrid_gradient(ni, cell, dm, kpts=None):
     dm_gpu = cp.asarray(dm)
     if ni.sorted_gaussian_pairs is None:
         ni.build()
-    if cell._pseudo:
-        vloc_g = multigrid.eval_vpplocG(cell, ni.mesh)
+    if fold_local is not None:
+        if nk != 1:
+            raise ValueError('fold_local is Gamma only')
+        basis = 0          # in the caller's AO-response contraction
+        rho_g = cp.asarray(fold_local)
     else:
-        vloc_g = multigrid.eval_nucG(cell, ni.mesh)
-    basis = multigrid_v2.convert_xc_on_g_mesh_to_fock_gradient(
-        ni, vloc_g[None, None], dm_gpu, hermi=1, kpts=kpts)
-    rho_g = multigrid_v2.evaluate_density_on_g_mesh(ni, dm_gpu, kpts)[0, 0]
+        vloc_g = local_g(cell, ni.mesh)
+        basis = multigrid_v2.convert_xc_on_g_mesh_to_fock_gradient(
+            ni, vloc_g[None, None], dm_gpu, hermi=1, kpts=kpts)
+        rho_g = multigrid_v2.evaluate_density_on_g_mesh(ni, dm_gpu, kpts)[0, 0]
     if cell._pseudo:
         centers = multigrid.eval_vpplocG_SI_gradient(cell, ni.mesh, rho_g)
         nonlocal_grad = vppnl_nuc_grad(cell, dm_gpu, kpts)
@@ -129,6 +162,14 @@ def _multigrid_gradient(ni, cell, dm, kpts=None):
         return np.asarray(to_host(basis + centers)) + np.asarray(to_host(nonlocal_grad))
     return (np.asarray(to_host(basis)) / nk + np.asarray(to_host(centers))
             + np.asarray(to_host(nonlocal_grad)) / nk)
+
+
+def local_g(cell, mesh):
+    '''v_loc(G) of cell's own nuclei / local pseudopotential, multigrid v2 layout.'''
+    from gpu4pyscf.pbc.dft import multigrid
+    if cell._pseudo:
+        return multigrid.eval_vpplocG(cell, mesh)
+    return multigrid.eval_nucG(cell, mesh)
 
 
 def _fft_gradient(cell, dm, mesh):

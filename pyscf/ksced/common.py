@@ -261,11 +261,18 @@ class KSCEDMixin(_KSCED):
         # Attraction between A's nuclei and B's frozen electrons. Pass the
         # callable so the environment can cache its first evaluation.
         e_vne_a_rho_b = env.e_vne_a_rho_b(self._vne_a)
-        # Add the half of J_AB not included in get_veff's Coulomb energy.
-        e_coul_ab_half = self._trace_dm(env.get_j_b(self, self.mol), dm) * .5
+        # Add the half of J_AB not included in get_veff's Coulomb energy. A grid
+        # pass that already integrated rho_A against B's potential tags it on
+        # vhf (fused route); otherwise trace the J_B matrix.
+        e_coul_ab_half = getattr(vhf, 'e_coul_ab_half', None)
+        if e_coul_ab_half is None:
+            e_coul_ab_half = self._trace_dm(env.get_j_b(self, self.mol), dm) * .5
 
         self.scf_summary['ksced_vne_a_rho_b'] = e_vne_a_rho_b
         self.scf_summary['ksced_coul_ab_half'] = e_coul_ab_half
+        # When B's local pseudopotential rides in B's potential (v_es^B on the
+        # mesh), report its share separately: J_AB = 2 * coul_ab_half - this.
+        self.scf_summary['ksced_vloc_b_rho_a'] = float(getattr(vhf, 'e_vloc_b_rho_a', 0.0) or 0.0)
         return (e_tot_elec + e_vne_a_rho_b + e_coul_ab_half,
                 e2 + e_coul_ab_half)
 

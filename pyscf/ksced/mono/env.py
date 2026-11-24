@@ -7,6 +7,7 @@ polymorphic seam.
 '''
 
 import copy
+import os
 
 import numpy
 from pyscf.lib import logger
@@ -14,6 +15,7 @@ from pyscf.lib import logger
 from pyscf.ksced.common import (_is_cell, _is_kscf, _kinetic_of, _spin_sum,
                                 _stack_like, _trace_energy)
 from pyscf.ksced.arrays import to_host as _host
+from pyscf.ksced.arrays import like as _like
 from pyscf.ksced.mono.griddens import _GridDensity, _MeshDensity
 from pyscf.ksced.mono.meshdata import _MeshData, is_fft_df as _is_fft_df
 from pyscf.ksced.mono.numint import _ksced_numint
@@ -216,6 +218,75 @@ class _FrozenEnvMB:
         self._griddens = None
         self._grids_b = None
         self._mesh = None
+        self.__dict__.pop('_ves_b', None)      # v_es^B and rho_B(G): B-only
+        self.__dict__.pop('_rho_b_g', None)
+
+    # -- B's electrostatics on the mesh (GPU4PySCF, Gamma) ----------------
+
+    def ves_on_mesh(self, ni=None):
+        '''Whether B's local pseudopotential lives on the mesh with v_J^B.
+
+        Then A sees v_es^B = v_J^B + v_loc^B as one local potential (built once
+        per trajectory), B's nonlocal projectors analytically in A's basis, and
+        A's pseudopotential meets rho_B through the mesh (mono/vne_cross.py): no
+        term is built in the A+B basis. Needs GPU4PySCF, the Gamma point, a
+        restricted B and the stored rho_B mesh; otherwise the A+B route is used.
+        '''
+        # Opt-in until validated against the A+B route: PYSCF_KSCED_VES_MESH=1.
+        if os.environ.get('PYSCF_KSCED_VES_MESH', '0') != '1':
+            return False
+        if self.kpts is not None or not _is_cell(self.mol_a) or self.polarized:
+            return False
+        if not type(getattr(self.mf_b, '_numint', None)).__module__.startswith('gpu4pyscf'):
+            return False
+        try:
+            import cupy  # noqa: F401
+        except ImportError:
+            return False
+        return self._mesh_data(ni or self.mf_b._numint) is not None
+
+    def v_es_b_weighted(self):
+        '''(v_J[rho_B] + v_loc^B) * w on the mesh, linear order; cached for the trajectory.'''
+        ves = self.__dict__.get('_ves_b')
+        if ves is None:
+            from pyscf.ksced.mono.vne_cross import local_pp_weighted
+            mesh = self._mesh_data(self.mf_b._numint)
+            vj = _like(mesh.rho(), mesh.vj()).reshape(-1)
+            vloc = local_pp_weighted(self.mol_b, self.mol_b.mesh)
+            ves = (vj, vloc)
+            self.__dict__['_ves_b'] = ves
+        return ves[0] + ves[1]
+
+    def vloc_b_weighted(self):
+        '''v_loc^B * w alone (for reporting the electron-nuclear share).'''
+        self.v_es_b_weighted()
+        return self.__dict__['_ves_b'][1]
+
+    def _rho_b_fourier(self):
+        '''sum_r rho_B(r) exp(-iG.r) w, C order (cupy); cached for the trajectory.'''
+        rho_g = self.__dict__.get('_rho_b_g')
+        if rho_g is None:
+            import cupy as cp
+            mesh = self._mesh_data(self.mf_b._numint)
+            shape = tuple(int(n) for n in self.mol_b.mesh)
+            rho0 = cp.asarray(mesh.rho())[0].reshape(shape)
+            rho_g = cp.fft.fftn(rho0).reshape(-1) * mesh.weight
+            self.__dict__['_rho_b_g'] = rho_g
+        return rho_g
+
+    def grad_vne_cross(self, dm_a):
+        '''(natm_a, 3) gradient of the A-B pseudopotential terms that move with A.
+
+        B's nonlocal projectors on A's density (A AO centres), plus A's local and
+        nonlocal pseudopotential on the frozen B density (A atom centres). B's
+        local pseudopotential is not here: it is part of v_es^B, whose Pulay
+        term the grid gradient takes with the Hartree potential.
+        '''
+        from pyscf.ksced.mono import vne_cross as vc
+        g = vc.b_nonlocal_grad_on_a(self.mol_a, self.mol_b, dm_a)
+        g += vc.a_local_on_rho_b(self.mol_a, self.mol_a.mesh, self._rho_b_fourier())[1]
+        g += vc.a_nonlocal_on_dm_b(self.mol_b, self.mol_a, _spin_sum(self.dm_b))[1]
+        return g
 
     # -- scratch mean-field objects --------------------------------------
 
@@ -290,9 +361,18 @@ class _FrozenEnvMB:
             self._vne_a_in_b = vne_ab[..., n:, n:] - self._vne_on(self.mol_b, kpt)
 
     def get_vne_b(self, mol=None, kpt=None):
-        '''V_ne[B] in A's basis: the A-A block of V_ne_ab, less A's own.'''
+        '''V_ne[B] in A's basis: the A-A block of V_ne_ab, less A's own.
+
+        On the mesh route (ves_on_mesh) only B's nonlocal projectors: B's local
+        pseudopotential is part of v_es^B and reaches A through get_j_b / the
+        fused grid pass.
+        '''
         if self._vne_b is None:
-            self._build_vne_cross_terms(kpt)
+            if self.ves_on_mesh():
+                from pyscf.ksced.mono.vne_cross import b_nonlocal_matrix
+                self._vne_b = _host(b_nonlocal_matrix(self.mol_a, self.mol_b))
+            else:
+                self._build_vne_cross_terms(kpt)
         return self._vne_b
 
     def _vne_a_in_bs_basis(self, kpt=None):
@@ -319,7 +399,13 @@ class _FrozenEnvMB:
             kpt = self.kpts if self.kpts is not None else getattr(mf, 'kpt', None)
             mesh = self._mesh_data(getattr(mf, '_numint', None), kpt)
             if mesh is not None and _is_fft_df(getattr(mf, 'with_df', None)):
-                self._j_b = mesh.matrix(mf, self.kpts)
+                if self.ves_on_mesh(getattr(mf, '_numint', None)):
+                    # v_es^B = v_J^B + v_loc^B: B's local pseudopotential with it.
+                    from pyscf.ksced.mono.meshdata import grid_matrix
+                    mesh._check_mesh(mf.with_df)
+                    self._j_b = grid_matrix(mf, self.v_es_b_weighted())
+                else:
+                    self._j_b = mesh.matrix(mf, self.kpts)
             else:
                 self._j_b = self._j_b_from_ab()
         return self._j_b
@@ -363,8 +449,17 @@ class _FrozenEnvMB:
         '''<V_ne[A]|rho_B>.
         '''
         if self._e_vne_a_rho_b is None:
-            self._e_vne_a_rho_b = _trace_energy(
-                self._vne_a_in_bs_basis(), self.dm_b, self.kpts)
+            if self.ves_on_mesh():
+                # A's local PP on rho_B(G) and A's projectors on D_B: no A+B basis.
+                from pyscf.ksced.mono import vne_cross as vc
+                e_loc = vc.a_local_on_rho_b(self.mol_a, self.mol_a.mesh,
+                                            self._rho_b_fourier(), with_grad=False)[0]
+                e_nl = vc.a_nonlocal_on_dm_b(self.mol_b, self.mol_a,
+                                             _spin_sum(self.dm_b), with_grad=False)[0]
+                self._e_vne_a_rho_b = e_loc + e_nl
+            else:
+                self._e_vne_a_rho_b = _trace_energy(
+                    self._vne_a_in_bs_basis(), self.dm_b, self.kpts)
         return self._e_vne_a_rho_b
 
     def grids_for_b(self, grids):
@@ -407,6 +502,24 @@ class _FrozenEnvMB:
         return self._nr(ni)(
             self.mol_b, self.grids_for_b(grids), xc, self.dm_b, 0, hermi,
             kpt, None, max_memory=max_memory)[1]
+
+    def e_b_skipped_pbc(self, ni, xc, kept, kpt=None):
+        '''E[rho_B] on the grid points a screened nr_rks skipped.
+
+        kept: grid indices the screened integration used (ni._screen_kept), or
+        None when it did not screen. On the skipped points A has no AOs, so the
+        integrand there is the functional of rho_B alone.
+        '''
+        if kept is None:
+            return 0.0
+        mesh = self._mesh_data(ni, self._k(kpt))
+        if mesh is None:
+            raise RuntimeError(
+                'KSCED: screened grid integration needs the rho_B mesh density')
+        e = mesh.energy_density(ni, xc)
+        skipped = e.sum() - e[_like(e, kept)].sum()
+        get = getattr(skipped, 'get', None)
+        return float(get() if callable(get) else skipped)
 
     def e_xc_pbc(self, ni, cell, grids, xc, hermi, kpt, max_memory):
         if self._e_xc is None:
