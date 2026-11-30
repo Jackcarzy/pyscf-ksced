@@ -109,16 +109,6 @@ mf_ainb = ksced.embed(pbc_dft.KRKS(cell_a, kpts=kpts, xc="PBE"), mf_b,
 mf_ainb.kernel()
 ```
 
-Every trace in the energy below becomes a k-point average,
-(1/N<sub>k</sub>) Σ<sub>k</sub> Tr[P<sub>k</sub> O<sub>k</sub>], as in PySCF's `KRKS`.
-
-| | Γ point (`RKS`, `UKS`) | k-points (`KRKS`) |
-|---|---|---|
-| `basis_mode="S"` | yes | yes |
-| `basis_mode="M"` | yes | yes |
-| Unrestricted (`UKS` / `KUKS`) | yes | no |
-| Analytic gradients (`basis_mode="M"`) | yes | yes |
-
 ### Embedded energy
 
 `mf_ainb.e_tot` is the energy of A embedded in frozen B. In
@@ -183,13 +173,6 @@ mf_ainb = ksced.embed(pbc_dft.KRKS(cell_a, kpts=kpts, xc="PBE"), mf_b, basis_mod
 mf_ainb.kernel()
 gradient_ainb_on_a = mf_ainb.nuc_grad_method().kernel()  # Hartree/Bohr
 ```
-
-## Package layout
-
-- `pyscf/ksced/ksced.py`: `embed()`, `frozen_env()` and class dispatch
-- `pyscf/ksced/common.py`, `arrays.py`: code shared by both basis modes
-- `pyscf/ksced/super/`: supermolecular basis (`basis_mode="S"`)
-- `pyscf/ksced/mono/`: monomolecular basis (`basis_mode="M"`), including gradients
 
 ## Examples
 
