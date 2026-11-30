@@ -14,7 +14,7 @@ periodic mesh that keeps the frozen density and its Hartree potential across
 geometries instead of rebuilding both at every point.
 '''
 
-__version__ = '0.2.0'
+__version__ = '1.1.0'
 
 from pyscf.ksced.ksced import embed, frozen_env
 
