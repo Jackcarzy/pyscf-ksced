@@ -16,6 +16,8 @@ rho_B and B's potential live on the same mesh (A's multigrid numint must use
 the FFTDF mesh B was stored on). Nothing scales with the cell's empty space:
 multigrid tasks are local to each shell pair.
 '''
+import functools
+
 import numpy
 
 
@@ -25,6 +27,47 @@ def is_multigrid(ni):
     except ImportError:
         return False
     return isinstance(ni, multigrid_v2.MultiGridNumInt)
+
+
+# Thomas-Fermi on the GPU, written out. Through eval_xc_eff, LDA_K_TF takes 50x
+# longer than PBE on the same mesh (1.5 s per call on 54 M points, H200).
+# e = C_F rho^(2/3) per electron, v = 5/3 C_F rho^(2/3); like libxc, points with
+# rho < TF_DENS_THRESHOLD (libxc's default dens_threshold) give e = v = 0.
+TF_CF = 0.3 * (3 * numpy.pi**2)**(2. / 3)
+TF_DENS_THRESHOLD = 1e-15
+
+
+XC_LDA_K_TF = 50        # libxc id
+
+
+@functools.lru_cache(maxsize=64)
+def _is_tf(code):
+    from pyscf.dft import libxc
+    try:
+        hyb, fn_facs = libxc.parse_xc(code)
+    except (KeyError, ValueError, TypeError):
+        return False
+    return (not any(hyb) and len(fn_facs) == 1
+            and fn_facs[0][0] == XC_LDA_K_TF and fn_facs[0][1] == 1)
+
+
+def is_tf(code):
+    '''True when code is plain Thomas-Fermi in any libxc spelling
+    ('LDA_K_TF', 'lda_k_tf,', 'XC_LDA_K_TF', 50).'''
+    if not isinstance(code, (str, int)):
+        return False
+    return _is_tf(code)
+
+
+def tf_eval(rho0, nvar=1):
+    '''(exc, v) of LDA_K_TF at density rho0 (ngrids,); v padded to (nvar, ngrids).'''
+    import cupy as cp
+    r = cp.where(rho0 >= TF_DENS_THRESHOLD, rho0, 0.0)
+    r23 = cp.cbrt(r)**2
+    exc = TF_CF * r23
+    v = cp.zeros((nvar, rho0.size))
+    v[0] = (5. / 3) * TF_CF * r23
+    return exc, v
 
 
 def ksced_potential_g(mf, dm):
@@ -78,6 +121,8 @@ def ksced_potential_g(mf, dm):
     xcni = env.mf_b._numint
 
     def functional(code, rho):
+        if is_tf(code):
+            return tf_eval(rho[0], nvar)
         xctype = xcni._xc_type(code)
         r = rho[:1] if xctype == 'LDA' else rho[:4]
         exc, v = xcni.eval_xc_eff(code, r, deriv=1, xctype=xctype, spin=0)[:2]

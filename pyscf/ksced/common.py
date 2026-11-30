@@ -255,6 +255,9 @@ class KSCEDMixin(_KSCED):
     def energy_elec(self, dm=None, h1e=None, vhf=None):
         if dm is None:
             dm = self.make_rdm1()
+        if vhf is None or getattr(vhf, 'ecoul', None) is None:
+            # Build it here so its tags (e_coul_ab_half) reach the J_AB term below.
+            vhf = self.get_veff(self.mol, dm)
         e_tot_elec, e2 = super().energy_elec(dm, h1e, vhf)
 
         env = self.with_env

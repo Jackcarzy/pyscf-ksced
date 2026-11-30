@@ -34,6 +34,8 @@ class _FrozenEnv:
         self._e_xc = None
         self._e_tnad_b = None
         self._e_vne_a_rho_b = None
+        # rho_B and B's energies on the k-point multigrid mesh (kmultigrid.py)
+        self.__dict__.pop('_kmg_cache', None)
         return self
 
     @property
