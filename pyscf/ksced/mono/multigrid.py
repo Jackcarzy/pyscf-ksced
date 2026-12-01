@@ -1,4 +1,9 @@
-'''KSCED on GPU4PySCF's multigrid (multigrid_v2.MultiGridNumInt), Gamma point.
+'''KSCED on GPU4PySCF's multigrid (multigrid_v2.MultiGridNumInt), Gamma point
+and k-points (SCF only; k-point forces stay on mono/kgrad.py).
+
+With k-points nothing below changes except step 1, which averages D_A(k) over
+k, and step 3, which returns one Fock matrix per k-point: rho_B and B's
+potential are real, k-independent mesh arrays.
 
 Multigrid splits a KS potential build into three steps, and KSCED only changes
 the middle one:
@@ -20,6 +25,8 @@ import functools
 
 import numpy
 
+from pyscf.ksced.arrays import to_host as _host
+
 
 def is_multigrid(ni):
     try:
@@ -27,6 +34,43 @@ def is_multigrid(ni):
     except ImportError:
         return False
     return isinstance(ni, multigrid_v2.MultiGridNumInt)
+
+
+def check_same_cell(cell, mg_cell):
+    '''Raise unless cell is the geometry the multigrid numint was built on.
+
+    The multigrid route collocates on mg_cell's shell pairs and mesh; a
+    different cell passed to get_veff would be ignored, giving a wrong veff.
+    '''
+    if cell is mg_cell:
+        return
+    same = (cell.nao == mg_cell.nao and cell.natm == mg_cell.natm
+            and numpy.array_equal(numpy.asarray(cell.mesh), numpy.asarray(mg_cell.mesh))
+            and numpy.allclose(cell.lattice_vectors(), mg_cell.lattice_vectors())
+            and numpy.allclose(cell.atom_coords(), mg_cell.atom_coords()))
+    if not same:
+        raise ValueError(
+            'KSCED multigrid: get_veff was given a cell that differs from the '
+            'one the multigrid numint was built on. Call mf.reset(cell) (and '
+            'rebuild the environment if B moved) before using a new geometry.')
+
+
+def check_hermi(hermi):
+    if hermi != 1:
+        raise NotImplementedError(
+            'KSCED multigrid supports hermi=1 only; got %r' % hermi)
+
+
+def _kpts_for(mf, env):
+    '''(nk, 3) k-points of the multigrid collocation: (1, 3) zeros at Gamma,
+    else B's k-point set, which A must share. None when they differ.'''
+    if env.kpts is None:
+        return numpy.zeros((1, 3))
+    kq = numpy.reshape(_host(env.kpts), (-1, 3))
+    ka = numpy.reshape(_host(getattr(mf, 'kpts', kq)), (-1, 3))
+    if ka.shape != kq.shape or not numpy.allclose(ka, kq, rtol=0, atol=1e-12):
+        return None
+    return kq
 
 
 # Thomas-Fermi on the GPU, written out. Through eval_xc_eff, LDA_K_TF takes 50x
@@ -86,7 +130,12 @@ def ksced_potential_g(mf, dm):
     ni = mf._numint
     cell = ni.cell
     env = mf.with_env
-    if env.polarized or env.kpts is not None:
+    if env.polarized:
+        return None
+    # rho_B and v_J[rho_B] are real, k-independent mesh arrays (B's k-point
+    # dm_B is averaged over k when collocated), so only A's side sees k.
+    kq = _kpts_for(mf, env)
+    if kq is None:
         return None
     xct, tt = ni._xc_type(mf.xc), ni._xc_type(mf.t_nad)
     if xct not in ('LDA', 'GGA') or tt not in ('LDA', 'GGA'):
@@ -107,10 +156,10 @@ def ksced_potential_g(mf, dm):
         ni._ksced_xc_type = ftype
 
     dm = cp.asarray(dm)
-    if cp.iscomplexobj(dm):
+    if env.kpts is None and cp.iscomplexobj(dm):
         dm = dm.real
-    kpts0 = numpy.zeros((1, 3))
-    density = mg2.evaluate_density_on_g_mesh(ni, dm, kpts0, ftype)   # (1, nvar, N) in G
+    # k-averaged over the (nk, nao, nao) dm at k; one 2-D dm at Gamma.
+    density = mg2.evaluate_density_on_g_mesh(ni, dm, kq, ftype)   # (1, nvar, N) in G
     rho_a_g = density[0, 0].copy()
     rho_a = mg2.ifft_in_place(density.reshape(-1, *mesh)).real.reshape(-1, ngrids)[:nvar] / w
     rho_a = cp.ascontiguousarray(rho_a)
@@ -169,6 +218,7 @@ def ksced_potential_g(mf, dm):
     out['ecoul_aa'] = float((rho_a_g.conj().dot(coul_g)).real) * 0.5 / cell.vol
     out['w_g'] = w_g + coul_g
     out['rho_a_g'] = rho_a_g
+    out['kq'] = kq
     return out
 
 
@@ -186,8 +236,11 @@ def ksced_veff(mf, dm):
     e_xc_b = env.e_xc_pbc(env.mf_b._numint, cell, mf.grids, mf.xc, hermi, None, max_memory)
     e_tnad = p['t_t'] - p['t_a'] - t_b
     exc = p['e_xc_t'] + e_tnad - e_xc_b
-    veff = mg2.convert_xc_on_g_mesh_to_fock(ni, p['w_g'].reshape(1, -1), hermi, numpy.zeros((1, 3)))
-    veff = cp.asarray(veff).reshape(-1, cell.nao, cell.nao)[0].real
+    kq = p['kq']
+    veff = mg2.convert_xc_on_g_mesh_to_fock(ni, p['w_g'].reshape(1, -1), hermi, kq)
+    veff = cp.asarray(veff).reshape(len(kq), cell.nao, cell.nao)
+    if env.kpts is None:
+        veff = veff[0].real          # Gamma RKS: one real matrix
     ecoul = p['ecoul_aa'] + p['e_ab_half'] + p['e_ext']
     mf.e_ext = p['e_ext']
     mf._log_electron_counts(p['n_total'])
@@ -202,6 +255,8 @@ def ksced_grid_gradient(mf, dm, fold_local=False):
     (grad_pp.vne_gradient(fold_local=rho_A(G)) then skips it).'''
     import cupy as cp
     from gpu4pyscf.pbc.dft import multigrid_v2 as mg2
+    if mf.with_env.kpts is not None:
+        return None         # Gamma only; k-point forces use mono/kgrad.py
     p = ksced_potential_g(mf, dm)
     if p is None:
         return None

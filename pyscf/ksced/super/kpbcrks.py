@@ -7,29 +7,8 @@ matrix is (nk, nao, nao); KNumInt.nr_rks already averages the density over k,
 and the mixin's _trace_dm averages each energy trace over k.
 '''
 
-import numpy
-
 from pyscf import lib
 from pyscf.ksced.common import KSCEDMixin, _as_like, _tag_array
-
-
-def _check_same_cell(cell, mg_cell):
-    '''Raise unless cell is the geometry the multigrid numint was built on.
-
-    The multigrid route collocates on mg_cell's shell pairs and mesh; a
-    different cell passed to get_veff would be ignored, giving a wrong veff.
-    '''
-    if cell is mg_cell:
-        return
-    same = (cell.nao == mg_cell.nao and cell.natm == mg_cell.natm
-            and numpy.array_equal(numpy.asarray(cell.mesh), numpy.asarray(mg_cell.mesh))
-            and numpy.allclose(cell.lattice_vectors(), mg_cell.lattice_vectors())
-            and numpy.allclose(cell.atom_coords(), mg_cell.atom_coords()))
-    if not same:
-        raise ValueError(
-            'KSCED k-point multigrid: get_veff was given a cell that differs from '
-            'the one the multigrid numint was built on. Call mf.reset(cell) '
-            '(and rebuild the environment if B moved) before using a new geometry.')
 
 
 class KSCEDKPBCRKS(KSCEDMixin):
@@ -51,17 +30,15 @@ class KSCEDKPBCRKS(KSCEDMixin):
         if ni.libxc.is_hybrid_xc(self.xc):
             raise NotImplementedError(
                 'KSCED supports pure functionals only; %s is a hybrid' % self.xc)
-        from pyscf.ksced.mono.multigrid import is_multigrid
+        from pyscf.ksced.mono.multigrid import is_multigrid, check_hermi, check_same_cell
         if is_multigrid(ni):
             # GPU4PySCF multigrid_v2: collocation, pointwise functionals and
             # J on the mesh (super/kmultigrid.py). That route works on ni.cell
             # and a Hermitian dm only, so refuse what it would silently ignore.
-            if hermi != 1:
-                raise NotImplementedError(
-                    'KSCED k-point multigrid supports hermi=1 only; got %r' % hermi)
-            _check_same_cell(cell, ni.cell)
-            from pyscf.ksced.super.kmultigrid import ksced_veff_k
-            return ksced_veff_k(self, dm, kpts)
+            from pyscf.ksced.super import kmultigrid
+            check_hermi(hermi)
+            check_same_cell(cell, ni.cell)
+            return kmultigrid.ksced_veff_k(self, dm, kpts)
         self.initialize_grids(cell, dm, kpts)
 
         env = self.with_env

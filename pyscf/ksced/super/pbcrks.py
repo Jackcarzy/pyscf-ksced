@@ -30,6 +30,14 @@ class KSCEDPBCRKS(KSCEDMixin):
         if ni.libxc.is_hybrid_xc(self.xc):
             raise NotImplementedError(
                 'KSCED supports pure functionals only; %s is a hybrid' % self.xc)
+        from pyscf.ksced.mono.multigrid import is_multigrid, check_hermi, check_same_cell
+        if is_multigrid(ni):
+            # GPU4PySCF multigrid_v2: the k-point route with one k-point
+            # (super/kmultigrid.py).
+            from pyscf.ksced.super import kmultigrid
+            check_hermi(hermi)
+            check_same_cell(cell, ni.cell)
+            return kmultigrid.ksced_veff_gamma(self, dm, kpt)
         self.initialize_grids(cell, dm, kpt)
 
         env = self.with_env

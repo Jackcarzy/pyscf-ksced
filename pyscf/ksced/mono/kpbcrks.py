@@ -35,6 +35,21 @@ class KSCEDMBKPBCRKS(KSCEDMBMixin):
             raise NotImplementedError(
                 'KSCED supports pure functionals only; %s is a hybrid' % self.xc)
         self._check_xc_types(ni)
+        from pyscf.ksced.mono import multigrid as _mg
+        if _mg.is_multigrid(ni):
+            # GPU4PySCF multigrid: the Gamma route's fused algebra with A's
+            # density k-averaged and a (nk, nao, nao) Fock (mono/multigrid.py).
+            _mg.check_hermi(hermi)
+            _mg.check_same_cell(cell, ni.cell)
+            out = _mg.ksced_veff(self, dm)
+            if out is None:
+                raise NotImplementedError(
+                    'KSCED k-point multigrid needs LDA/GGA functionals, a '
+                    'restricted B on the same k-points as A, and A on the '
+                    'FFTDF mesh B was stored on')
+            vxc, ecoul, exc, self.e_tnad, e_ab_half, e_vloc_b = out
+            return _tag_array(vxc, ecoul=ecoul, exc=exc, vj=None, vk=None,
+                              e_coul_ab_half=e_ab_half, e_vloc_b_rho_a=e_vloc_b)
         self.initialize_grids(cell, dm, kpts)
 
         env = self.with_env

@@ -73,6 +73,8 @@ class KSCEDMBPBCRKS(KSCEDMBMixin):
         from pyscf.ksced.mono import multigrid as _mg
         if _mg.is_multigrid(ni):
             # GPU4PySCF multigrid: same fused algebra, multigrid density/Fock.
+            _mg.check_hermi(hermi)
+            _mg.check_same_cell(cell, ni.cell)
             out = _mg.ksced_veff(self, dm)
             if out is None:
                 raise NotImplementedError(

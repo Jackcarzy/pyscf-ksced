@@ -18,8 +18,10 @@ The energy terms are the ones super/kpbcrks.py builds with FFTDF:
 import numpy
 
 
-def ksced_veff_k(mf, dm, kpts):
-    '''Tagged (nk, nao, nao) KSCED potential of A on multigrid; sets mf.e_tnad.'''
+def ksced_veff_k(mf, dm, kpts, single=False):
+    '''Tagged (nk, nao, nao) KSCED potential of A on multigrid; sets mf.e_tnad.
+    With single (Gamma RKS, see ksced_veff_gamma), dm, env.dm_b and the
+    returned veff are (nao, nao).'''
     import cupy as cp
     from gpu4pyscf.pbc import tools
     from gpu4pyscf.pbc.dft import multigrid_v2 as mg2
@@ -113,6 +115,20 @@ def ksced_veff_k(mf, dm, kpts):
     e_ab_half = float(cp.vdot(rho_a_g, rho_b_g * coulg).real) * .5 / cell.vol
     veff = mg2.convert_xc_on_g_mesh_to_fock(ni, (w_g + vj_t_g).reshape(1, -1), 1, kpts)
     veff = cp.asarray(veff).reshape(len(kpts), cell.nao, cell.nao)
+    if single:
+        # Gamma-point RKS: one (nao, nao) matrix, real at k = 0.
+        veff = veff[0]
+        if not numpy.any(kpts):
+            veff = veff.real
     exc = e_xc_t + e_tnad - cache['e_xc_b']
     return tag_array(veff, ecoul=ecoul, exc=exc, vj=None, vk=None,
                      e_coul_ab_half=e_ab_half)
+
+
+def ksced_veff_gamma(mf, dm, kpt):
+    '''The same at one k-point (pbc RKS, normally Gamma): dm and veff are
+    (nao, nao). multigrid_v2 collocates a 2-D dm at a (1, 3) kpts, as
+    mono/multigrid.py does, so this is ksced_veff_k with nk = 1.'''
+    if kpt is None:
+        kpt = numpy.zeros(3)
+    return ksced_veff_k(mf, dm, numpy.reshape(kpt, (1, 3)), single=True)
